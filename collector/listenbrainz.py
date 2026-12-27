@@ -14,6 +14,7 @@ API = "https://api.listenbrainz.org/1"
 PLAYS_PER_PAGE = 1000  # the most ListenBrainz allows
 ATTEMPTS = 5
 DAY = 86_400
+UNEXPECTED = "ListenBrainz sent a reply in an unexpected format."
 
 
 class CollectorError(Exception):
@@ -67,12 +68,15 @@ def fetch_pages(username, now, days, *, get=get_json):
         )
         try:
             listens = page["payload"]["listens"]
-            oldest = min((play["listened_at"] for play in listens), default=None)
+            times = [play["listened_at"] for play in listens]
         except (KeyError, TypeError):
-            raise CollectorError("ListenBrainz sent a reply in an unexpected format.") from None
+            raise CollectorError(UNEXPECTED) from None
+        if not isinstance(listens, list) or not all(type(ts) is int for ts in times):
+            raise CollectorError(UNEXPECTED)
         pages.append(page)
-        if oldest is None or oldest < now - days * DAY:
+        if not times or min(times) < now - days * DAY:
             return pages
+        oldest = min(times)
         # max_ts leaves out its own second, so ask for the oldest second again in case
         # it continues on the next page, unless that would repeat the same request.
         max_ts = oldest + 1 if oldest + 1 < max_ts else oldest

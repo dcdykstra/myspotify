@@ -101,6 +101,10 @@ def test_username_is_escaped_in_the_address():
         {"payload": {"listens": None}},
         [],
         {"payload": {"listens": [{"recording_msid": "no time"}]}},
+        {"payload": {"listens": {}}},
+        {"payload": {"listens": ""}},
+        {"payload": {"listens": [play(None, "a")]}},
+        {"payload": {"listens": [play("5", "a")]}},
     ],
 )
 def test_unexpected_reply_fails(reply):
