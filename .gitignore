@@ -9,3 +9,6 @@ __pycache__/
 .cache
 package_upload/
 .DS_Store
+samconfig.toml
+.aws-sam/
+.pytest_cache/

@@ -1,0 +1,88 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Saves recent ListenBrainz plays to a private S3 bucket once a day.
+
+Parameters:
+  ListenBrainzUsername:
+    Type: String
+    MinLength: 1
+    Description: The ListenBrainz account to read. Its plays are public.
+  AlertEmail:
+    Type: String
+    MinLength: 3
+    Description: Where to send an email when a run fails.
+
+Resources:
+  PlaysBucket:
+    Type: AWS::S3::Bucket
+    # Removing this setup never deletes the saved plays.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CollectorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  Collector:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: collector.app.handler
+      Runtime: python3.13
+      MemorySize: 256
+      Timeout: 300
+      LoggingConfig:
+        LogGroup: !Ref CollectorLogs
+      Environment:
+        Variables:
+          LISTENBRAINZ_USERNAME: !Ref ListenBrainzUsername
+          BUCKET: !Ref PlaysBucket
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${PlaysBucket.Arn}/listens/*"
+      Events:
+        Daily:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 10 * * ? *) # 10:00 UTC
+
+  FailureEmail:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  FailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The listening collector failed. Its next daily run fetches the last 30 days again.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Collector
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref FailureEmail
+
+Outputs:
+  BucketName:
+    Value: !Ref PlaysBucket
+  FunctionName:
+    Value: !Ref Collector
