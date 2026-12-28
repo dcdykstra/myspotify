@@ -1,23 +1,46 @@
 import gzip
+import io
 import json
 from datetime import UTC, datetime
 
 import pytest
+from botocore.exceptions import ClientError
 
 from collector import app
 from collector.app import collect
-from collector.listenbrainz import CollectorError
+from collector.spotify import CollectorError
 
-NOW = datetime(2026, 12, 26, 10, 0, 4, tzinfo=UTC)
-PAGES = [{"payload": {"listens": [{"listened_at": 1, "recording_msid": "é"}]}}]
+NOON = datetime(2026, 12, 26, 12, 0, 4, tzinfo=UTC)
+LATER = datetime(2026, 12, 26, 12, 30, 4, tzinfo=UTC)
+MORNING = datetime(2026, 12, 27, 10, 0, 4, tzinfo=UTC)
+
+
+def reply(*numbers):
+    return {
+        "items": [
+            {"played_at": f"play-{n}", "track": {"id": f"song-{n}", "name": "Privé"}}
+            for n in numbers
+        ]
+    }
 
 
 class FakeS3:
     def __init__(self):
-        self.puts = []
+        self.files = {}
 
-    def put_object(self, **kwargs):
-        self.puts.append(kwargs)
+    def put_object(self, Bucket, Key, Body, **options):
+        assert Bucket == "bucket"
+        if Key.startswith("listens/"):
+            assert options["IfNoneMatch"] == "*"  # never replaces a file
+        self.files[Key] = Body
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.files:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": io.BytesIO(self.files[Key])}
+
+    def saved(self, key):
+        return json.loads(gzip.decompress(self.files[key]))
 
 
 @pytest.fixture
@@ -25,69 +48,125 @@ def s3():
     return FakeS3()
 
 
-def pages(username, now, days):
-    return PAGES
-
-
-def failing(username, now, days):
-    raise CollectorError("down")
-
-
-def test_saves_replies_unchanged(s3):
-    key = collect("someone", "bucket", s3, NOW, fetch=pages)
-    assert key == "listens/20261226T100004Z.json.gz"
-    assert (s3.puts[0]["Bucket"], s3.puts[0]["Key"]) == ("bucket", key)
-    saved = json.loads(gzip.decompress(s3.puts[0]["Body"]))
-    assert saved == {
-        "format": 1,
-        "fetched_at": "2026-12-26T10:00:04Z",
-        "days": 30,
-        "pages": PAGES,
+def test_saves_the_reply_unchanged(s3):
+    key = collect("bucket", s3, NOON, reply(1, 2))
+    assert key == "listens/20261226T120004Z.json.gz"
+    assert s3.saved(key) == {
+        "format": 2,
+        "fetched_at": "2026-12-26T12:00:04Z",
+        "possible_gap": False,
+        "reply": reply(1, 2),
     }
 
 
-def test_asks_for_the_right_window(s3):
-    asked = []
-    collect("someone", "bucket", s3, NOW, days=60, fetch=lambda *a: asked.append(a) or PAGES)
-    assert asked == [("someone", int(NOW.timestamp()), 60)]
+def test_saves_nothing_without_a_new_play(s3):
+    collect("bucket", s3, NOON, reply(1, 2))
+    assert collect("bucket", s3, LATER, reply(1, 2)) is None
+    assert collect("bucket", s3, LATER, reply(2, 3)) is not None
 
 
-def test_saves_a_file_when_nothing_was_played(s3):
-    collect("someone", "bucket", s3, NOW, fetch=lambda *a: [{"payload": {"listens": []}}])
-    assert len(s3.puts) == 1
+def test_always_saves_before_the_daily_load(s3):
+    collect("bucket", s3, NOON, reply(1))
+    assert collect("bucket", s3, MORNING, reply(1)) is not None
+    assert collect("bucket", s3, MORNING.replace(minute=30), reply(1)) is None
 
 
-def test_never_replaces_a_file(s3):
-    collect("someone", "bucket", s3, NOW, fetch=pages)
-    assert s3.puts[0]["IfNoneMatch"] == "*"
+@pytest.mark.parametrize(
+    ("second", "gap"),
+    [
+        (range(50, 100), True),  # a full reply, and nothing in common
+        (range(49, 99), False),  # one play in common
+        (range(50, 90), False),  # not full, so nothing was cut off
+    ],
+)
+def test_possible_gap(s3, second, gap):
+    collect("bucket", s3, NOON, reply(*range(50)))
+    assert s3.saved(collect("bucket", s3, LATER, reply(*second)))["possible_gap"] is gap
 
 
-def test_saves_nothing_when_a_page_fails(s3):
-    with pytest.raises(CollectorError):
-        collect("someone", "bucket", s3, NOW, fetch=failing)
-    assert s3.puts == []
+def test_an_empty_reply_does_not_forget_the_last_one(s3):
+    collect("bucket", s3, NOON, reply(*range(50)))
+    assert collect("bucket", s3, LATER, reply()) is None
+    assert s3.saved(collect("bucket", s3, LATER, reply(*range(50, 100))))["possible_gap"]
 
 
-@pytest.mark.parametrize("days", [0, -1, 366, "30", True])
-def test_rejects_a_bad_window(s3, days):
-    with pytest.raises(ValueError):
-        collect("someone", "bucket", s3, NOW, days=days, fetch=pages)
-    assert s3.puts == []
+def test_unreadable_memory_does_not_stop_collecting(s3):
+    s3.files["state/latest.json"] = b"{"
+    assert collect("bucket", s3, NOON, reply(1)) is not None
 
 
-def test_does_not_log_the_username(s3, capsys):
-    collect("someone", "bucket", s3, NOW, fetch=pages)
-    assert "someone" not in capsys.readouterr().out
+def test_other_storage_errors_are_not_hidden(s3, monkeypatch):
+    def refuse(**kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+
+    monkeypatch.setattr(s3, "get_object", refuse)
+    with pytest.raises(ClientError):
+        collect("bucket", s3, NOON, reply(1))
 
 
-@pytest.mark.parametrize("event, days", [({}, 30), ({"days": 60}, 60), ({"source": "aws.events"}, 30)])
-def test_handler_reads_its_settings(monkeypatch, event, days):
-    asked = []
-    monkeypatch.setenv("LISTENBRAINZ_USERNAME", "someone")
+def test_the_file_is_saved_before_the_memory(s3, monkeypatch):
+    order = []
+    monkeypatch.setattr(s3, "put_object", lambda **kwargs: order.append(kwargs["Key"]))
+    collect("bucket", s3, NOON, reply(1))
+    assert order == ["listens/20261226T120004Z.json.gz", "state/latest.json"]
+
+
+def test_songs_never_appear_in_the_log(s3, capsys):
+    collect("bucket", s3, NOON, reply(1))
+    out = capsys.readouterr().out
+    assert "Priv" not in out and "song-1" not in out
+
+
+class FakeSSM:
+    def __init__(self, order):
+        self.order = order
+        self.names = ["client_id", "client_secret", "refresh_token"]
+
+    def get_parameters(self, Names, WithDecryption):
+        assert WithDecryption
+        assert sorted(Names) == [f"/listening-collector/{name}" for name in sorted(self.names)]
+        folder = "/listening-collector/"
+        return {"Parameters": [{"Name": folder + name, "Value": name} for name in self.names]}
+
+    def put_parameter(self, **kwargs):
+        self.order.append(kwargs)
+
+
+@pytest.fixture
+def aws(monkeypatch, s3):
+    order = []
+    ssm = FakeSSM(order)
     monkeypatch.setenv("BUCKET", "bucket")
-    monkeypatch.setattr(app.boto3, "client", lambda service: service)
+    monkeypatch.setattr(app.boto3, "client", lambda name: {"s3": s3, "ssm": ssm}[name])
+    monkeypatch.setattr(app.spotify, "refresh", lambda *a: ("short", "new"))
     monkeypatch.setattr(
-        app, "collect", lambda name, bucket, s3, now, days: asked.append((name, bucket, s3, days)) or "key"
+        app.spotify, "recently_played", lambda token: order.append(token) or reply(1)
     )
-    assert app.handler(event, None) == {"key": "key"}
-    assert asked == [("someone", "bucket", "s3", days)]
+    ssm.order = order
+    return ssm
+
+
+def test_a_new_refresh_token_is_saved_before_anything_else(aws):
+    app.handler({}, None)
+    assert aws.order == [
+        {
+            "Name": "/listening-collector/refresh_token",
+            "Value": "new",
+            "Type": "SecureString",
+            "Overwrite": True,
+        },
+        "short",
+    ]
+
+
+def test_the_token_is_not_rewritten_when_unchanged(aws, monkeypatch):
+    monkeypatch.setattr(app.spotify, "refresh", lambda *a: ("short", None))
+    assert app.handler({}, None)["key"].startswith("listens/")
+    assert aws.order == ["short"]
+
+
+def test_missing_secrets_are_explained(aws):
+    aws.names = ["client_id"]
+    aws.get_parameters = lambda **kwargs: {"Parameters": []}
+    with pytest.raises(CollectorError, match="collector.sign_in"):
+        app.handler({}, None)

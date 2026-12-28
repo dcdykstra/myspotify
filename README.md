@@ -1,12 +1,12 @@
 # Listening collector
 
-A small AWS Lambda that saves the last 30 days of [ListenBrainz](https://listenbrainz.org) plays to a private S3 bucket every day at 10:00 UTC. ListenBrainz records the plays from Spotify. Another project reads the files.
+A small AWS Lambda that asks Spotify for the owner's latest plays every 30 minutes and saves them to a private S3 bucket. Another project reads the files every morning.
 
-Plays on ListenBrainz are public. The username and alert email are entered when deploying, so they are never stored here.
-
-- Each run adds one compressed file, such as `listens/20261226T100004Z.json.gz`, holding ListenBrainz's replies unchanged. Files overlap, so late plays and missed days fix themselves.
-- If any part of a run fails, nothing is saved and AWS sends an email.
-- `src/` is older code that reads from Spotify directly. The collector doesn't use it.
+- Spotify returns at most 50 plays. Each run asks for all of them, so runs overlap and late plays are caught.
+- A run adds one compressed file, such as `listens/20261228T100004Z.json.gz`, with Spotify's reply unchanged. Without new plays it adds nothing, except at 10:00 UTC, just before the files are read.
+- `possible_gap` in a file means more than 50 plays may have finished since the run before.
+- After 3 failed runs in a row, AWS sends an email.
+- `src/` is older code. The collector doesn't use it.
 
 ## Test
 
@@ -14,23 +14,25 @@ Plays on ListenBrainz are public. The username and alert email are entered when 
     .venv/Scripts/python -m pip install -r requirements-dev.txt
     .venv/Scripts/python -m pytest
 
-## Deploy
+## Sign in to Spotify
 
-Use AWS CloudShell, which has everything needed. Deploy from a fresh clone, because the whole folder is uploaded.
+Needed once, and again every 180 days. In the [Spotify dashboard](https://developer.spotify.com/dashboard), the app needs the redirect address `http://127.0.0.1:8888/callback`.
+
+In AWS CloudShell, in the region where the collector runs:
 
     git clone https://github.com/dcdykstra/myspotify.git && cd myspotify
+    python3 -m collector.sign_in
+
+After you approve, the browser shows a page that can't be reached. That is expected: copy its whole address into CloudShell. The client ID, secret and token are stored encrypted in Parameter Store, under `/listening-collector/`.
+
+## Deploy
+
+Sign in first. Then, in the same fresh clone:
+
     sam deploy --guided --stack-name listening-collector --capabilities CAPABILITY_IAM
 
-Then confirm the subscription email from AWS, or no alerts will arrive.
+Use the same alert email as before, and confirm AWS's subscription email if one arrives.
 
 ## Run by hand
 
-In the Lambda console, run a test with one of these:
-
-| Event | Result |
-|---|---|
-| `{}` | Saves the last 30 days |
-| `{"days": 60}` | Saves a longer window, up to 365 days, after a long outage |
-| `{"days": 0}` | Fails on purpose, to check the alert email |
-
-Removing the setup keeps the bucket and its files.
+In the Lambda console, run a test with `{}`. Removing the setup keeps the bucket and its files.
